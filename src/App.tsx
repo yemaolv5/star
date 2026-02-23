@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Shield, Target, Trophy, AlertTriangle, RefreshCw, Globe } from 'lucide-react';
+import { Shield, Target, Trophy, AlertTriangle, RefreshCw, Globe, Zap, Share2, Twitter, Facebook, Link as LinkIcon } from 'lucide-react';
 import { 
   GAME_WIDTH, 
   GAME_HEIGHT, 
@@ -17,7 +17,9 @@ import {
   ROCKET_SPEED_BASE,
   MISSILE_SPEED,
   EXPLOSION_MAX_RADIUS,
-  EXPLOSION_GROWTH_RATE
+  EXPLOSION_GROWTH_RATE,
+  PARTICLE_COUNT,
+  COMBO_TIMEOUT
 } from './constants';
 import { 
   Rocket, 
@@ -26,39 +28,107 @@ import {
   Battery, 
   City, 
   GameStatus, 
-  Point 
+  Particle
 } from './types';
 
 const translations = {
   zh: {
-    title: "yemaolv新星防御",
-    start: "开始游戏",
-    restart: "再玩一次",
-    win: "任务成功！",
-    lose: "防御失败",
-    score: "得分",
-    target: "目标",
-    ammo: "弹药",
-    round: "关卡",
+    title: "Yemaolv 新星防御",
+    start: "进入作战系统",
+    restart: "重新部署",
+    win: "防线守住！",
+    lose: "防线崩溃",
+    score: "战绩得分",
+    target: "防御目标",
+    ammo: "能量储备",
+    round: "波次",
     description: "点击屏幕拦截敌方火箭。保护你的城市和炮台！",
     winDesc: "你成功守护了地球！",
     loseDesc: "所有炮台已被摧毁。",
+    combo: "连击",
+    share: "分享战绩",
+    copied: "链接已复制",
   },
   en: {
-    title: "yemaolv Nova Defense",
-    start: "Start Game",
-    restart: "Play Again",
-    win: "Mission Success!",
-    lose: "Defense Failed",
-    score: "Score",
-    target: "Target",
-    ammo: "Ammo",
-    round: "Round",
+    title: "Yemaolv Nova Defense",
+    start: "Enter Combat System",
+    restart: "Redeploy",
+    win: "Defense Held!",
+    lose: "Defense Collapsed",
+    score: "Combat Score",
+    target: "Defense Target",
+    ammo: "Energy Reserves",
+    round: "Wave",
     description: "Click to intercept enemy rockets. Protect your cities and batteries!",
     winDesc: "You successfully defended Earth!",
     loseDesc: "All batteries have been destroyed.",
+    combo: "COMBO",
+    share: "Share Result",
+    copied: "Link copied",
   }
 };
+
+// Audio System
+class GameAudio {
+  private ctx: AudioContext | null = null;
+
+  init() {
+    if (!this.ctx) this.ctx = new AudioContext();
+  }
+
+  playShoot() {
+    if (!this.ctx) return;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(400, this.ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(100, this.ctx.currentTime + 0.1);
+    gain.gain.setValueAtTime(0.1, this.ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + 0.1);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start();
+    osc.stop(this.ctx.currentTime + 0.1);
+  }
+
+  playExplosion() {
+    if (!this.ctx) return;
+    const noise = this.ctx.createBufferSource();
+    const bufferSize = this.ctx.sampleRate * 0.2;
+    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+    noise.buffer = buffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1000, this.ctx.currentTime);
+    filter.frequency.exponentialRampToValueAtTime(100, this.ctx.currentTime + 0.2);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.2, this.ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + 0.2);
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.ctx.destination);
+    noise.start();
+  }
+
+  playHit() {
+    if (!this.ctx) return;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(800, this.ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(1200, this.ctx.currentTime + 0.05);
+    gain.gain.setValueAtTime(0.1, this.ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + 0.05);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start();
+    osc.stop(this.ctx.currentTime + 0.05);
+  }
+}
+
+const audio = new GameAudio();
 
 export default function App() {
   const [lang, setLang] = useState<'zh' | 'en'>('zh');
@@ -67,32 +137,58 @@ export default function App() {
   const [score, setScore] = useState(0);
   const [status, setStatus] = useState<GameStatus>('START');
   const [round, setRound] = useState(1);
+  const [combo, setCombo] = useState(0);
+  const [showShare, setShowShare] = useState(false);
+  const [copied, setCopied] = useState(false);
   
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const requestRef = useRef<number>(null);
+  const lastHitTimeRef = useRef<number>(0);
   
-  // Game State Refs (to avoid closure issues in game loop)
+  // Game State Refs
   const rocketsRef = useRef<Rocket[]>([]);
   const missilesRef = useRef<Missile[]>([]);
   const explosionsRef = useRef<Explosion[]>([]);
+  const particlesRef = useRef<Particle[]>([]);
   const batteriesRef = useRef<Battery[]>(
     BATTERY_CONFIGS.map(b => ({ ...b, y: GAME_HEIGHT - 30, maxAmmo: b.ammo, destroyed: false }))
   );
   const citiesRef = useRef<City[]>(
     Array.from({ length: CITY_COUNT }).map((_, i) => ({
       id: i,
-      x: 150 + i * 100 + (i >= 3 ? 100 : 0), // Spread around center battery
+      x: 120 + i * 80 + (i >= 3 ? 120 : 0),
       y: GAME_HEIGHT - 20,
       destroyed: false
     }))
   );
 
+  const createParticles = (x: number, y: number, color: string) => {
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = Math.random() * 3 + 1;
+      particlesRef.current.push({
+        id: Math.random().toString(36).substr(2, 9),
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 1,
+        maxLife: Math.random() * 0.5 + 0.5,
+        color,
+        size: Math.random() * 3 + 1
+      });
+    }
+  };
+
   const initGame = useCallback(() => {
+    audio.init();
     setScore(0);
     setRound(1);
+    setCombo(0);
     rocketsRef.current = [];
     missilesRef.current = [];
     explosionsRef.current = [];
+    particlesRef.current = [];
     batteriesRef.current = BATTERY_CONFIGS.map(b => ({ ...b, y: GAME_HEIGHT - 30, maxAmmo: b.ammo, destroyed: false }));
     citiesRef.current = Array.from({ length: CITY_COUNT }).map((_, i) => ({
       id: i,
@@ -109,7 +205,7 @@ export default function App() {
     if (targets.length === 0) return;
     
     const target = targets[Math.floor(Math.random() * targets.length)];
-    const speed = ROCKET_SPEED_BASE + (round * 0.1);
+    const speed = ROCKET_SPEED_BASE + (round * 0.05);
     
     rocketsRef.current.push({
       id: Math.random().toString(36).substr(2, 9),
@@ -117,7 +213,11 @@ export default function App() {
       y: 0,
       targetX: target.x,
       speed,
-      angle: Math.atan2(GAME_HEIGHT - 0, target.x - startX)
+      angle: Math.atan2(GAME_HEIGHT - 0, target.x - startX),
+      acceleration: Math.random() * 0.002,
+      wobble: Math.random() * 2,
+      wobbleSpeed: Math.random() * 0.05,
+      time: 0
     });
   }, [round]);
 
@@ -137,7 +237,6 @@ export default function App() {
     const x = (clientX - rect.left) * scaleX;
     const y = (clientY - rect.top) * scaleY;
 
-    // Find closest available battery
     const availableBatteries = batteriesRef.current
       .filter(b => !b.destroyed && b.ammo > 0)
       .sort((a, b) => Math.abs(a.x - x) - Math.abs(b.x - x));
@@ -145,6 +244,7 @@ export default function App() {
     if (availableBatteries.length > 0) {
       const battery = availableBatteries[0];
       battery.ammo -= 1;
+      audio.playShoot();
       
       missilesRef.current.push({
         id: Math.random().toString(36).substr(2, 9),
@@ -163,21 +263,34 @@ export default function App() {
   const update = useCallback(() => {
     if (status !== 'PLAYING') return;
 
+    const now = Date.now();
+    if (now - lastHitTimeRef.current > COMBO_TIMEOUT) {
+      setCombo(0);
+    }
+
     // 1. Update Rockets
     rocketsRef.current.forEach(r => {
-      r.x += Math.cos(r.angle) * r.speed;
+      r.time += 1;
+      r.speed += r.acceleration;
+      const wobble = Math.sin(r.time * r.wobbleSpeed) * r.wobble;
+      r.x += Math.cos(r.angle) * r.speed + wobble;
       r.y += Math.sin(r.angle) * r.speed;
 
-      // Check collision with ground/targets
       if (r.y >= GAME_HEIGHT - 20) {
-        // Find what it hit
         const hitCity = citiesRef.current.find(c => !c.destroyed && Math.abs(c.x - r.x) < 30);
-        if (hitCity) hitCity.destroyed = true;
+        if (hitCity) {
+          hitCity.destroyed = true;
+          createParticles(hitCity.x, hitCity.y, COLORS.CITY);
+          audio.playExplosion();
+        }
         
         const hitBattery = batteriesRef.current.find(b => !b.destroyed && Math.abs(b.x - r.x) < 40);
-        if (hitBattery) hitBattery.destroyed = true;
+        if (hitBattery) {
+          hitBattery.destroyed = true;
+          createParticles(hitBattery.x, hitBattery.y, COLORS.BATTERY);
+          audio.playExplosion();
+        }
 
-        // Rocket is gone
         r.y = GAME_HEIGHT + 100;
       }
     });
@@ -199,8 +312,10 @@ export default function App() {
           radius: 0,
           maxRadius: EXPLOSION_MAX_RADIUS,
           growing: true,
-          done: false
+          done: false,
+          color: COLORS.EXPLOSION
         });
+        audio.playExplosion();
       }
     });
     missilesRef.current = missilesRef.current.filter(m => m.progress < 1);
@@ -215,31 +330,44 @@ export default function App() {
         if (e.radius <= 0) e.done = true;
       }
 
-      // Check collision with rockets
       rocketsRef.current.forEach(r => {
         const dist = Math.sqrt(Math.pow(r.x - e.x, 2) + Math.pow(r.y - e.y, 2));
         if (dist < e.radius) {
-          r.y = GAME_HEIGHT + 100; // Destroy rocket
+          r.y = GAME_HEIGHT + 100;
+          createParticles(r.x, r.y, COLORS.ROCKET);
+          audio.playHit();
+          
           setScore(prev => {
-            const newScore = prev + SCORE_PER_ROCKET;
+            const bonus = Math.floor(combo / 5) * 10;
+            const newScore = prev + SCORE_PER_ROCKET + bonus;
             if (newScore >= WIN_SCORE) setStatus('WON');
             return newScore;
           });
+          setCombo(c => c + 1);
+          lastHitTimeRef.current = Date.now();
         }
       });
     });
     explosionsRef.current = explosionsRef.current.filter(e => !e.done);
 
-    // 4. Check Lose Condition
-    if (batteriesRef.current.every(b => b.destroyed)) {
+    // 4. Update Particles
+    particlesRef.current.forEach(p => {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.life -= 0.02;
+    });
+    particlesRef.current = particlesRef.current.filter(p => p.life > 0);
+
+    // 5. Check Lose Condition
+    if (batteriesRef.current.every(b => b.destroyed) || citiesRef.current.every(c => c.destroyed)) {
       setStatus('LOST');
     }
 
-    // 5. Spawn Rockets
-    if (Math.random() < 0.0416) {
+    // 6. Spawn Rockets
+    if (Math.random() < 0.04 + (round * 0.005)) {
       spawnRocket();
     }
-  }, [status, round, spawnRocket]);
+  }, [status, round, spawnRocket, combo]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -250,22 +378,33 @@ export default function App() {
     ctx.fillStyle = COLORS.BACKGROUND;
     ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
 
+    // Draw Grid
+    ctx.strokeStyle = 'rgba(0, 243, 255, 0.05)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < GAME_WIDTH; x += 40) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, GAME_HEIGHT); ctx.stroke();
+    }
+    for (let y = 0; y < GAME_HEIGHT; y += 40) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(GAME_WIDTH, y); ctx.stroke();
+    }
+
     // Draw Cities
     citiesRef.current.forEach(c => {
       if (c.destroyed) return;
+      ctx.shadowBlur = 15;
+      ctx.shadowColor = COLORS.CITY;
       ctx.fillStyle = COLORS.CITY;
       ctx.beginPath();
-      ctx.rect(c.x - 20, c.y - 15, 40, 15);
+      ctx.roundRect(c.x - 20, c.y - 15, 40, 15, 2);
       ctx.fill();
-      // Add some windows
-      ctx.fillStyle = '#000';
-      ctx.fillRect(c.x - 15, c.y - 12, 5, 5);
-      ctx.fillRect(c.x + 10, c.y - 12, 5, 5);
+      ctx.shadowBlur = 0;
     });
 
     // Draw Batteries
     batteriesRef.current.forEach(b => {
       if (b.destroyed) return;
+      ctx.shadowBlur = 20;
+      ctx.shadowColor = COLORS.BATTERY;
       ctx.fillStyle = COLORS.BATTERY;
       ctx.beginPath();
       ctx.moveTo(b.x - 30, b.y + 10);
@@ -274,12 +413,12 @@ export default function App() {
       ctx.lineTo(b.x - 20, b.y - 10);
       ctx.closePath();
       ctx.fill();
+      ctx.shadowBlur = 0;
       
-      // Ammo count text
       ctx.fillStyle = COLORS.TEXT;
-      ctx.font = '12px Arial';
+      ctx.font = 'bold 14px "JetBrains Mono"';
       ctx.textAlign = 'center';
-      ctx.fillText(b.ammo.toString(), b.x, b.y + 25);
+      ctx.fillText(b.ammo.toString(), b.x, b.y + 28);
     });
 
     // Draw Rockets
@@ -288,49 +427,71 @@ export default function App() {
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(r.x, r.y);
-      // Draw trail
-      const startX = r.x - Math.cos(r.angle) * 50;
-      const startY = r.y - Math.sin(r.angle) * 50;
+      const startX = r.x - Math.cos(r.angle) * 60;
+      const startY = r.y - Math.sin(r.angle) * 60;
       ctx.lineTo(startX, Math.max(0, startY));
       ctx.stroke();
       
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = COLORS.ROCKET;
       ctx.fillStyle = COLORS.ROCKET;
       ctx.beginPath();
       ctx.arc(r.x, r.y, 4, 0, Math.PI * 2);
       ctx.fill();
+      ctx.shadowBlur = 0;
     });
 
     // Draw Missiles
     missilesRef.current.forEach(m => {
       ctx.strokeStyle = COLORS.MISSILE;
       ctx.lineWidth = 2;
+      ctx.setLineDash([5, 5]);
       ctx.beginPath();
       ctx.moveTo(m.startX, m.startY);
       ctx.lineTo(m.x, m.y);
       ctx.stroke();
+      ctx.setLineDash([]);
       
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = COLORS.MISSILE;
       ctx.fillStyle = COLORS.MISSILE;
       ctx.beginPath();
       ctx.arc(m.x, m.y, 4, 0, Math.PI * 2);
       ctx.fill();
+      ctx.shadowBlur = 0;
 
       // Target X
       ctx.strokeStyle = COLORS.MISSILE;
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(m.targetX - 5, m.targetY - 5);
-      ctx.lineTo(m.targetX + 5, m.targetY + 5);
-      ctx.moveTo(m.targetX + 5, m.targetY - 5);
-      ctx.lineTo(m.targetX - 5, m.targetY + 5);
+      ctx.moveTo(m.targetX - 8, m.targetY - 8);
+      ctx.lineTo(m.targetX + 8, m.targetY + 8);
+      ctx.moveTo(m.targetX + 8, m.targetY - 8);
+      ctx.lineTo(m.targetX - 8, m.targetY + 8);
       ctx.stroke();
     });
 
     // Draw Explosions
     explosionsRef.current.forEach(e => {
-      ctx.fillStyle = COLORS.EXPLOSION;
+      const gradient = ctx.createRadialGradient(e.x, e.y, 0, e.x, e.y, e.radius);
+      gradient.addColorStop(0, 'white');
+      gradient.addColorStop(0.3, e.color);
+      gradient.addColorStop(1, 'transparent');
+      ctx.fillStyle = gradient;
       ctx.beginPath();
       ctx.arc(e.x, e.y, e.radius, 0, Math.PI * 2);
       ctx.fill();
     });
+
+    // Draw Particles
+    particlesRef.current.forEach(p => {
+      ctx.globalAlpha = p.life;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.globalAlpha = 1;
 
   }, []);
 
@@ -347,38 +508,79 @@ export default function App() {
     };
   }, [gameLoop]);
 
+  const copyLink = () => {
+    navigator.clipboard.writeText(window.location.href);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
   return (
-    <div className="min-h-screen bg-neutral-950 text-white font-sans selection:bg-emerald-500/30">
-      {/* Header */}
-      <header className="fixed top-0 left-0 right-0 p-4 flex justify-between items-center z-50 bg-gradient-to-b from-black/80 to-transparent">
-        <div className="flex items-center gap-3">
-          <div className="p-2 bg-emerald-500 rounded-lg shadow-lg shadow-emerald-500/20">
+    <div className="min-h-screen bg-[#020205] text-white font-sans selection:bg-cyan-500/30 overflow-hidden">
+      {/* HUD Header */}
+      <header className="fixed top-0 left-0 right-0 p-4 md:p-6 flex justify-between items-center z-50 bg-gradient-to-b from-black/90 to-transparent">
+        <div className="flex items-center gap-4">
+          <motion.div 
+            animate={{ rotate: 360 }}
+            transition={{ duration: 20, repeat: Infinity, ease: "linear" }}
+            className="p-2 bg-cyan-500 rounded-full shadow-[0_0_20px_rgba(0,243,255,0.5)]"
+          >
             <Shield className="w-6 h-6 text-black" />
-          </div>
+          </motion.div>
           <div>
-            <h1 className="text-xl font-bold tracking-tight">{t.title}</h1>
-            <p className="text-[10px] uppercase tracking-widest text-emerald-500 font-semibold opacity-80">Orbital Defense System</p>
+            <h1 className="text-xl md:text-2xl font-black tracking-tighter italic uppercase text-cyan-400 drop-shadow-[0_0_10px_rgba(0,243,255,0.5)]">
+              {t.title}
+            </h1>
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 bg-cyan-500 rounded-full animate-pulse" />
+              <p className="text-[10px] uppercase tracking-[0.2em] text-cyan-500/80 font-bold">System Online</p>
+            </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-6">
+        <div className="flex items-center gap-4 md:gap-8">
           <div className="text-right">
             <p className="text-[10px] uppercase tracking-widest text-neutral-500 font-bold">{t.score}</p>
-            <p className="text-2xl font-mono font-bold text-emerald-400">{score.toString().padStart(5, '0')}</p>
+            <p className="text-2xl md:text-4xl font-mono font-black text-cyan-400 tabular-nums">
+              {score.toString().padStart(5, '0')}
+            </p>
           </div>
           <button 
             onClick={() => setLang(l => l === 'zh' ? 'en' : 'zh')}
-            className="p-2 hover:bg-white/10 rounded-full transition-colors"
+            className="p-2 hover:bg-cyan-500/20 rounded-full transition-all border border-transparent hover:border-cyan-500/50"
           >
-            <Globe className="w-5 h-5" />
+            <Globe className="w-5 h-5 text-cyan-500" />
           </button>
         </div>
       </header>
 
+      {/* Combo Display */}
+      <AnimatePresence>
+        {combo > 1 && (
+          <motion.div 
+            key={combo}
+            initial={{ scale: 0.5, opacity: 0, x: -20 }}
+            animate={{ scale: 1, opacity: 1, x: 0 }}
+            exit={{ scale: 1.5, opacity: 0 }}
+            className="fixed left-6 top-24 z-40 flex flex-col items-start"
+          >
+            <div className="flex items-center gap-2 px-4 py-2 bg-cyan-500 text-black font-black italic rounded-r-full shadow-[0_0_30px_rgba(0,243,255,0.4)]">
+              <Zap className="w-5 h-5 fill-current" />
+              <span className="text-2xl">{combo} {t.combo}</span>
+            </div>
+            <motion.div 
+              initial={{ width: "100%" }}
+              animate={{ width: "0%" }}
+              transition={{ duration: COMBO_TIMEOUT / 1000, ease: "linear" }}
+              className="h-1 bg-cyan-400 mt-1"
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Main Game Area */}
-      <main className="relative w-full h-screen flex items-center justify-center overflow-hidden">
+      <main className="relative w-full h-screen flex items-center justify-center">
         <div 
-          className="relative aspect-[4/3] w-full max-w-4xl bg-black shadow-2xl border border-white/5 rounded-xl overflow-hidden cursor-crosshair"
+          className="relative aspect-[4/3] w-full max-w-5xl bg-black/40 shadow-[0_0_100px_rgba(0,0,0,1)] border border-cyan-500/10 rounded-2xl overflow-hidden cursor-crosshair"
           onMouseDown={handleCanvasClick}
           onTouchStart={handleCanvasClick}
         >
@@ -396,28 +598,34 @@ export default function App() {
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                className="absolute inset-0 bg-black/90 backdrop-blur-sm flex flex-col items-center justify-center p-8 text-center"
+                className="absolute inset-0 bg-[#020205]/95 backdrop-blur-xl flex flex-col items-center justify-center p-8 text-center z-50"
               >
                 <motion.div
-                  initial={{ y: 20, opacity: 0 }}
+                  initial={{ y: 40, opacity: 0 }}
                   animate={{ y: 0, opacity: 1 }}
-                  transition={{ delay: 0.2 }}
+                  transition={{ delay: 0.2, type: "spring" }}
                 >
-                  <h2 className="text-5xl font-black mb-4 tracking-tighter bg-gradient-to-br from-white to-neutral-500 bg-clip-text text-transparent">
-                    {t.title}
-                  </h2>
-                  <p className="text-neutral-400 max-w-md mb-8 leading-relaxed">
+                  <div className="relative inline-block mb-6">
+                    <h2 className="text-6xl md:text-8xl font-black italic tracking-tighter uppercase text-white drop-shadow-[0_0_30px_rgba(255,255,255,0.3)]">
+                      {t.title.split(' ')[0]}
+                      <span className="text-cyan-500 block md:inline ml-0 md:ml-4">{t.title.split(' ').slice(1).join(' ')}</span>
+                    </h2>
+                    <div className="absolute -inset-4 bg-cyan-500/10 blur-3xl -z-10 rounded-full" />
+                  </div>
+                  
+                  <p className="text-neutral-400 max-w-lg mx-auto mb-12 text-lg font-medium leading-relaxed">
                     {t.description}
                   </p>
+
                   <button 
                     onClick={initGame}
-                    className="group relative px-8 py-4 bg-emerald-500 text-black font-bold rounded-full overflow-hidden transition-all hover:scale-105 active:scale-95 shadow-xl shadow-emerald-500/20"
+                    className="group relative px-12 py-5 bg-cyan-500 text-black font-black text-xl italic rounded-full overflow-hidden transition-all hover:scale-105 active:scale-95 shadow-[0_0_50px_rgba(0,243,255,0.3)]"
                   >
-                    <span className="relative z-10 flex items-center gap-2">
-                      <Target className="w-5 h-5" />
+                    <span className="relative z-10 flex items-center gap-3">
+                      <Target className="w-6 h-6" />
                       {t.start}
                     </span>
-                    <div className="absolute inset-0 bg-white translate-y-full group-hover:translate-y-0 transition-transform duration-300 opacity-20" />
+                    <div className="absolute inset-0 bg-white translate-x-full group-hover:translate-x-0 transition-transform duration-500 opacity-30" />
                   </button>
                 </motion.div>
               </motion.div>
@@ -427,38 +635,55 @@ export default function App() {
               <motion.div 
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
-                className="absolute inset-0 bg-black/95 backdrop-blur-md flex flex-col items-center justify-center p-8 text-center"
+                className="absolute inset-0 bg-[#020205]/98 backdrop-blur-2xl flex flex-col items-center justify-center p-8 text-center z-50"
               >
                 <motion.div
-                  initial={{ scale: 0.9, opacity: 0 }}
+                  initial={{ scale: 0.8, opacity: 0 }}
                   animate={{ scale: 1, opacity: 1 }}
-                  className="max-w-md"
+                  className="max-w-xl w-full"
                 >
-                  {status === 'WON' ? (
-                    <Trophy className="w-20 h-20 text-yellow-400 mx-auto mb-6" />
-                  ) : (
-                    <AlertTriangle className="w-20 h-20 text-red-500 mx-auto mb-6" />
-                  )}
+                  <div className="relative inline-block mb-8">
+                    {status === 'WON' ? (
+                      <Trophy className="w-24 h-24 text-yellow-400 mx-auto drop-shadow-[0_0_30px_rgba(250,204,21,0.5)]" />
+                    ) : (
+                      <AlertTriangle className="w-24 h-24 text-red-500 mx-auto drop-shadow-[0_0_30px_rgba(239,68,68,0.5)]" />
+                    )}
+                  </div>
                   
-                  <h2 className={`text-4xl font-black mb-2 tracking-tight ${status === 'WON' ? 'text-emerald-400' : 'text-red-500'}`}>
+                  <h2 className={`text-5xl md:text-7xl font-black mb-4 italic tracking-tighter uppercase ${status === 'WON' ? 'text-cyan-400' : 'text-red-500'}`}>
                     {status === 'WON' ? t.win : t.lose}
                   </h2>
-                  <p className="text-neutral-400 mb-8">
+                  <p className="text-neutral-400 mb-12 text-xl">
                     {status === 'WON' ? t.winDesc : t.loseDesc}
                   </p>
                   
-                  <div className="bg-white/5 rounded-2xl p-6 mb-8 border border-white/10">
-                    <p className="text-xs uppercase tracking-widest text-neutral-500 font-bold mb-1">{t.score}</p>
-                    <p className="text-4xl font-mono font-black text-white">{score}</p>
+                  <div className="grid grid-cols-2 gap-4 mb-12">
+                    <div className="bg-white/5 rounded-3xl p-8 border border-white/10 backdrop-blur-sm">
+                      <p className="text-[10px] uppercase tracking-[0.3em] text-neutral-500 font-black mb-2">{t.score}</p>
+                      <p className="text-5xl font-mono font-black text-white tabular-nums">{score}</p>
+                    </div>
+                    <div className="bg-white/5 rounded-3xl p-8 border border-white/10 backdrop-blur-sm">
+                      <p className="text-[10px] uppercase tracking-[0.3em] text-neutral-500 font-black mb-2">{t.round}</p>
+                      <p className="text-5xl font-mono font-black text-white tabular-nums">{round}</p>
+                    </div>
                   </div>
 
-                  <button 
-                    onClick={initGame}
-                    className="flex items-center gap-2 mx-auto px-8 py-4 bg-white text-black font-bold rounded-full hover:bg-emerald-400 transition-colors active:scale-95"
-                  >
-                    <RefreshCw className="w-5 h-5" />
-                    {t.restart}
-                  </button>
+                  <div className="flex flex-col md:flex-row gap-4 justify-center">
+                    <button 
+                      onClick={initGame}
+                      className="flex items-center justify-center gap-3 px-10 py-5 bg-cyan-500 text-black font-black text-lg italic rounded-full hover:bg-white transition-all active:scale-95 shadow-[0_0_30px_rgba(0,243,255,0.3)]"
+                    >
+                      <RefreshCw className="w-6 h-6" />
+                      {t.restart}
+                    </button>
+                    <button 
+                      onClick={() => setShowShare(true)}
+                      className="flex items-center justify-center gap-3 px-10 py-5 bg-white/10 text-white font-black text-lg italic rounded-full hover:bg-white/20 transition-all border border-white/10"
+                    >
+                      <Share2 className="w-6 h-6" />
+                      {t.share}
+                    </button>
+                  </div>
                 </motion.div>
               </motion.div>
             )}
@@ -466,43 +691,103 @@ export default function App() {
         </div>
       </main>
 
-      {/* Footer Stats */}
-      <footer className="fixed bottom-0 left-0 right-0 p-6 flex justify-center gap-12 bg-gradient-to-t from-black/80 to-transparent pointer-events-none">
+      {/* Share Modal */}
+      <AnimatePresence>
+        {showShare && (
+          <motion.div 
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-6 bg-black/80 backdrop-blur-sm"
+            onClick={() => setShowShare(false)}
+          >
+            <motion.div 
+              initial={{ y: 50, scale: 0.9 }}
+              animate={{ y: 0, scale: 1 }}
+              className="bg-[#0a0a10] border border-white/10 p-8 rounded-[2rem] max-w-sm w-full shadow-2xl"
+              onClick={e => e.stopPropagation()}
+            >
+              <h3 className="text-2xl font-black italic uppercase mb-6 text-center">{t.share}</h3>
+              <div className="grid grid-cols-3 gap-4 mb-8">
+                <button className="flex flex-col items-center gap-2 p-4 bg-white/5 rounded-2xl hover:bg-[#1DA1F2]/20 transition-colors group">
+                  <Twitter className="w-8 h-8 group-hover:text-[#1DA1F2]" />
+                  <span className="text-[10px] font-bold">Twitter</span>
+                </button>
+                <button className="flex flex-col items-center gap-2 p-4 bg-white/5 rounded-2xl hover:bg-[#4267B2]/20 transition-colors group">
+                  <Facebook className="w-8 h-8 group-hover:text-[#4267B2]" />
+                  <span className="text-[10px] font-bold">Facebook</span>
+                </button>
+                <button 
+                  onClick={copyLink}
+                  className="flex flex-col items-center gap-2 p-4 bg-white/5 rounded-2xl hover:bg-cyan-500/20 transition-colors group"
+                >
+                  <LinkIcon className="w-8 h-8 group-hover:text-cyan-500" />
+                  <span className="text-[10px] font-bold">{copied ? t.copied : 'Link'}</span>
+                </button>
+              </div>
+              <button 
+                onClick={() => setShowShare(false)}
+                className="w-full py-4 bg-white/5 text-neutral-400 font-bold rounded-2xl hover:text-white transition-colors"
+              >
+                Close
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Footer HUD */}
+      <footer className="fixed bottom-0 left-0 right-0 p-6 md:p-10 flex justify-center gap-12 md:gap-24 bg-gradient-to-t from-black/90 to-transparent pointer-events-none">
         <div className="flex flex-col items-center">
-          <p className="text-[10px] uppercase tracking-widest text-neutral-500 font-bold mb-2">{t.target}</p>
-          <div className="flex gap-1">
+          <p className="text-[10px] uppercase tracking-[0.3em] text-neutral-500 font-black mb-4">{t.target}</p>
+          <div className="flex gap-2">
             {citiesRef.current.map(c => (
               <div 
                 key={c.id} 
-                className={`w-3 h-3 rounded-sm transition-colors duration-500 ${c.destroyed ? 'bg-red-900/50' : 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]'}`} 
+                className={`w-4 h-6 rounded-sm transition-all duration-700 ${c.destroyed ? 'bg-red-900/20 border border-red-900/50' : 'bg-yellow-400 shadow-[0_0_15px_rgba(250,204,21,0.6)] border border-yellow-200/50'}`} 
               />
             ))}
           </div>
         </div>
 
         <div className="flex flex-col items-center">
-          <p className="text-[10px] uppercase tracking-widest text-neutral-500 font-bold mb-2">{t.ammo}</p>
-          <div className="flex gap-4">
+          <p className="text-[10px] uppercase tracking-[0.3em] text-neutral-500 font-black mb-4">{t.ammo}</p>
+          <div className="flex gap-6 md:gap-12">
             {batteriesRef.current.map(b => (
               <div key={b.id} className="flex flex-col items-center">
-                <div className="w-12 h-1 bg-neutral-800 rounded-full overflow-hidden">
+                <div className="relative w-16 md:w-24 h-2 bg-neutral-900 rounded-full overflow-hidden border border-white/5">
                   <motion.div 
-                    className={`h-full ${b.destroyed ? 'bg-red-900' : 'bg-emerald-400'}`}
+                    className={`h-full ${b.destroyed ? 'bg-red-900' : 'bg-cyan-400 shadow-[0_0_10px_rgba(0,243,255,0.5)]'}`}
                     animate={{ width: `${(b.ammo / b.maxAmmo) * 100}%` }}
                   />
                 </div>
-                <span className={`text-[10px] font-mono mt-1 ${b.destroyed ? 'text-red-900' : 'text-neutral-400'}`}>
-                  {b.ammo}
-                </span>
+                <div className="flex items-center gap-2 mt-2">
+                  <span className={`text-xs font-mono font-black ${b.destroyed ? 'text-red-900' : 'text-cyan-500'}`}>
+                    {b.ammo.toString().padStart(2, '0')}
+                  </span>
+                  <div className={`w-1.5 h-1.5 rounded-full ${b.ammo > 0 && !b.destroyed ? 'bg-cyan-500 animate-pulse' : 'bg-neutral-800'}`} />
+                </div>
               </div>
             ))}
           </div>
         </div>
       </footer>
 
-      {/* Background Grid Effect */}
-      <div className="fixed inset-0 pointer-events-none opacity-20 z-[-1]">
-        <div className="absolute inset-0 bg-[linear-gradient(to_right,#80808012_1px,transparent_1px),linear-gradient(to_bottom,#80808012_1px,transparent_1px)] bg-[size:40px_40px]" />
+      {/* Progress Bar (Top) */}
+      <div className="fixed top-0 left-0 right-0 h-1 z-[60]">
+        <motion.div 
+          className="h-full bg-cyan-500 shadow-[0_0_10px_rgba(0,243,255,0.8)]"
+          animate={{ width: `${(score / WIN_SCORE) * 100}%` }}
+        />
+      </div>
+
+      {/* Scanning Line Effect */}
+      <div className="fixed inset-0 pointer-events-none z-10 overflow-hidden opacity-10">
+        <motion.div 
+          animate={{ y: ["0%", "100%"] }}
+          transition={{ duration: 4, repeat: Infinity, ease: "linear" }}
+          className="w-full h-[2px] bg-cyan-400 shadow-[0_0_20px_rgba(0,243,255,1)]"
+        />
       </div>
     </div>
   );

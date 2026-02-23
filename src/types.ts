@@ -11,6 +11,10 @@ export interface Rocket extends Entity {
   targetX: number;
   speed: number;
   angle: number;
+  acceleration: number;
+  wobble: number;
+  wobbleSpeed: number;
+  time: number;
 }
 
 export interface Missile extends Entity {
@@ -27,6 +31,16 @@ export interface Explosion extends Entity {
   maxRadius: number;
   growing: boolean;
   done: boolean;
+  color: string;
+}
+
+export interface Particle extends Entity {
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  size: number;
 }
 
 export interface Battery {
@@ -51,4 +65,6 @@ export interface GameState {
   score: number;
   status: GameStatus;
   round: number;
+  combo: number;
+  lastHitTime: number;
 }
